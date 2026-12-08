@@ -1,0 +1,213 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PUBLIC role guard</title>
+<style>
+  :root { --bg:#0f1720; --panel:#17212c; --line:#26323f; --text:#e6edf3; --mute:#8b9bab;
+          --ok:#3fb950; --warn:#d29922; --bad:#f85149; --info:#29b5e8; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:14px/1.45 -apple-system,Segoe UI,Roboto,sans-serif; background:var(--bg); color:var(--text); }
+  header { display:flex; align-items:center; gap:16px; padding:14px 24px; border-bottom:1px solid var(--line); }
+  header h1 { font-size:18px; margin:0; font-weight:600; }
+  header .sub { color:var(--mute); }
+  header .spacer { flex:1; }
+  main { padding:20px 24px; display:grid; gap:20px; }
+  .grid { display:grid; gap:16px; grid-template-columns:repeat(auto-fit,minmax(260px,1fr)); }
+  .card { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:16px; }
+  .card h2 { font-size:13px; text-transform:uppercase; letter-spacing:.06em; color:var(--mute); margin:0 0 12px; font-weight:600; }
+  .acct { display:flex; flex-direction:column; gap:6px; }
+  .acct .name { font-size:16px; font-weight:600; }
+  .kv { display:flex; justify-content:space-between; color:var(--mute); }
+  .kv b { color:var(--text); font-weight:500; }
+  .pill { display:inline-block; padding:2px 8px; border-radius:10px; font-size:12px; font-weight:600; }
+  .s-OK,.s-SUCCESS,.s-REMEDIATED { background:#1f3d2a; color:var(--ok); }
+  .s-DRIFT_DRY_RUN,.s-SKIPPED,.s-BLOCKED,.s-RUNNING { background:#3d321a; color:var(--warn); }
+  .s-ERROR,.s-PARTIAL,.s-FAILED,.s-NOT_EFFECTIVE,.s-MANUAL { background:#4a1d1d; color:var(--bad); }
+  .s-none { background:#26323f; color:var(--mute); }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  th { text-align:left; color:var(--mute); font-weight:500; border-bottom:1px solid var(--line); padding:6px 8px; }
+  td { border-bottom:1px solid var(--line); padding:6px 8px; vertical-align:top; }
+  tr.click { cursor:pointer; } tr.click:hover td { background:#1d2935; }
+  td.mono, .mono { font-family:ui-monospace,Menlo,monospace; font-size:12px; }
+  .scroll { max-height:380px; overflow:auto; }
+  button { background:var(--info); color:#04121a; border:0; border-radius:6px; padding:8px 14px; font-weight:600; cursor:pointer; }
+  button.secondary { background:transparent; color:var(--text); border:1px solid var(--line); }
+  button:disabled { opacity:.5; cursor:wait; }
+  .big { font-size:28px; font-weight:600; }
+  .mute { color:var(--mute); }
+  svg text { fill:var(--mute); font-size:10px; }
+  #toast { position:fixed; right:20px; bottom:20px; background:var(--panel); border:1px solid var(--line);
+           border-radius:8px; padding:12px 16px; display:none; max-width:420px; }
+  .two { display:grid; gap:16px; grid-template-columns:2fr 1fr; }
+  @media (max-width:1000px) { .two { grid-template-columns:1fr; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>PUBLIC role guard</h1>
+  <span class="sub" id="sub">loading…</span>
+  <span class="spacer"></span>
+  <span class="mute" id="who"></span>
+  <button class="secondary" id="btnDry">Dry run now</button>
+  <button id="btnRun">Enforce now</button>
+</header>
+<main>
+  <div class="grid" id="kpis"></div>
+  <section>
+    <div class="grid" id="accounts"></div>
+  </section>
+  <div class="two">
+    <div class="card"><h2>Drift and remediation, last 30 days</h2><div id="trend"></div></div>
+    <div class="card"><h2>Active policy</h2><div id="policy"></div></div>
+  </div>
+  <div class="two">
+    <div class="card"><h2>Recent runs <span class="mute">(click for findings)</span></h2>
+      <div class="scroll"><table id="runs"></table></div></div>
+    <div class="card"><h2>Exceptions</h2><div class="scroll"><table id="exceptions"></table></div></div>
+  </div>
+  <div class="card" id="findingsCard" style="display:none">
+    <h2 id="findingsTitle">Findings</h2><div class="scroll"><table id="findings"></table></div></div>
+  <div class="card"><h2>Remediation log</h2><div class="scroll"><table id="remediations"></table></div></div>
+</main>
+<div id="toast"></div>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+function el(tag, attrs, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (k === "class") e.className = v; else if (k === "onclick") e.onclick = v; else e.setAttribute(k, v);
+  }
+  for (const k of kids) e.append(k instanceof Node ? k : document.createTextNode(k ?? ""));
+  return e;
+}
+const fmt = (t) => t ? new Date(t.replace(" ", "T") + (/[Z+]/.test(t) ? "" : "Z")).toLocaleString() : "–";
+const pill = (s) => el("span", { class: "pill s-" + (s || "none") }, s || "never checked");
+function toast(msg, ms = 5000) { const t = $("toast"); t.textContent = msg; t.style.display = "block";
+  clearTimeout(t._h); t._h = setTimeout(() => t.style.display = "none", ms); }
+
+function table(node, cols, rows, onRow) {
+  node.replaceChildren(el("tr", {}, ...cols.map(c => el("th", {}, c[0]))));
+  for (const r of rows) {
+    const tr = el("tr", onRow ? { class: "click", onclick: () => onRow(r) } : {},
+      ...cols.map(([, key, kind]) => {
+        const v = typeof key === "function" ? key(r) : r[key];
+        if (kind === "pill") return el("td", {}, pill(v));
+        return el("td", kind === "mono" ? { class: "mono" } : {}, v instanceof Node ? v : (v ?? "").toString());
+      }));
+    node.append(tr);
+  }
+  if (!rows.length) node.append(el("tr", {}, el("td", { colspan: cols.length, class: "mute" }, "nothing yet")));
+}
+
+function kpi(label, value, sub) {
+  return el("div", { class: "card" }, el("h2", {}, label), el("div", { class: "big" }, String(value)),
+            el("div", { class: "mute" }, sub || ""));
+}
+
+function trendChart(rows) {
+  const W = 640, H = 180, P = 24, n = Math.max(rows.length, 1);
+  const max = Math.max(1, ...rows.map(r => Math.max(r.drift, r.remediated)));
+  const bw = (W - 2 * P) / n;
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", `0 0 ${W} ${H}`); svg.setAttribute("width", "100%");
+  const add = (tag, a, text) => { const e = document.createElementNS(ns, tag);
+    for (const k in a) e.setAttribute(k, a[k]); if (text) e.textContent = text; svg.append(e); return e; };
+  rows.forEach((r, i) => {
+    const x = P + i * bw, h1 = (H - 2 * P) * r.drift / max, h2 = (H - 2 * P) * r.remediated / max;
+    add("rect", { x: x + 2, y: H - P - h1, width: bw / 2 - 3, height: h1, fill: "#d29922" });
+    add("rect", { x: x + bw / 2, y: H - P - h2, width: bw / 2 - 3, height: h2, fill: "#3fb950" });
+    if (r.problems) add("circle", { cx: x + bw / 2, cy: P - 8, r: 4, fill: "#f85149" });
+    add("text", { x: x + bw / 2, y: H - 8, "text-anchor": "middle" }, String(r.day).slice(5));
+  });
+  add("text", { x: P, y: 12 }, "max " + max);
+  const legend = el("div", { class: "mute" }, "amber = drift found, green = remediated, red dot = errors/blocked that day");
+  return [svg, legend];
+}
+
+async function load() {
+  const r = await fetch("/api/overview", { cache: "no-store" });
+  if (!r.ok) { $("sub").textContent = "error " + r.status; return; }
+  const d = await r.json();
+  $("who").textContent = d.caller;
+  const p = d.policy[0];
+  $("sub").textContent = p ? `policy v${p.policy_version} · ${d.accounts.length} accounts` : "no policy captured";
+
+  const bad = d.accounts.filter(a => ["ERROR", "PARTIAL", "BLOCKED"].includes(a.status)).length;
+  const last = d.runs[0];
+  const today = d.trend.length ? d.trend[d.trend.length - 1] : { drift: 0, remediated: 0 };
+  $("kpis").replaceChildren(
+    kpi("Fleet compliant", `${d.accounts.filter(a => a.status === "OK").length}/${d.accounts.length}`,
+        bad ? `${bad} need attention` : "all latest checks clean or remediated"),
+    kpi("Last run", last ? fmt(last.started_at) : "–", last ? `${last.triggered_by} · ${last.status}` : ""),
+    kpi("Drift today", today.drift || 0, `${today.remediated || 0} remediated`),
+    kpi("Active exceptions", d.exceptions.filter(e => e.active).length, "time-boxed, approved"));
+
+  $("accounts").replaceChildren(...d.accounts.map(a => el("div", { class: "card acct" },
+    el("div", { class: "kv" }, el("span", { class: "name" }, a.account_name), pill(a.status)),
+    el("div", { class: "kv" }, "mode", el("b", {}, a.mode + (a.dry_run ? " · dry run" : " · enforcing") + (a.enabled ? "" : " · disabled"))),
+    el("div", { class: "kv" }, "PUBLIC grants", el("b", {}, a.grants_observed ?? "–")),
+    el("div", { class: "kv" }, "last drift / fixed", el("b", {}, `${a.drift_found ?? "–"} / ${a.remediated ?? "–"}`)),
+    el("div", { class: "kv" }, "checked", el("b", {}, fmt(a.started_at))),
+    a.account_url ? el("div", { class: "mono mute" }, a.account_url) : "",
+    a.error ? el("div", { class: "mono", style: "color:var(--bad)" }, a.error.split("\n")[0]) : "")));
+
+  $("trend").replaceChildren(...trendChart(d.trend));
+
+  if (p) {
+    const scopes = Object.entries(p.scopes ? (typeof p.scopes === "string" ? JSON.parse(p.scopes) : p.scopes) : {});
+    $("policy").replaceChildren(
+      el("div", { class: "big" }, "v" + p.policy_version),
+      el("div", { class: "mute" }, `${fmt(p.created_at)} by ${p.created_by}`),
+      el("p", {}, p.comment || ""),
+      el("table", {}, el("tr", {}, el("th", {}, "scope"), el("th", {}, "approved grants")),
+        ...scopes.map(([k, v]) => el("tr", {}, el("td", {}, k === "*" ? "* (fleet-wide)" : k), el("td", {}, String(v))))));
+  }
+
+  table($("runs"), [["started", r => fmt(r.started_at)], ["trigger", "triggered_by"], ["policy", "policy_version"],
+    ["accts", "accounts_checked"], ["drift", "drift_found"], ["fixed", "remediated"], ["status", "status", "pill"]],
+    d.runs, showRun);
+
+  table($("exceptions"), [["", e => pill(e.active ? "OK" : "SKIPPED")], ["scope", "account_name"],
+    ["grant", e => `${e.privilege} ${e.granted_on} ${e.object_name}`, "mono"], ["ticket", "ticket"],
+    ["approved", "approved_by"], ["until", e => fmt(e.valid_to)]], d.exceptions);
+
+  table($("remediations"), [["when", r => fmt(r.checked_at)], ["account", "account_name"], ["type", "drift_type"],
+    ["grant", r => `${r.privilege} ${r.granted_on} ${r.object_name}`, "mono"], ["grantor", "granted_by"],
+    ["action", "action"], ["result", "result", "pill"], ["sql / error", r => r.error || r.sql_executed, "mono"],
+    ["trigger", "triggered_by"]], d.remediations);
+}
+
+async function showRun(run) {
+  const r = await fetch("/api/runs/" + encodeURIComponent(run.run_id));
+  const rows = await r.json();
+  $("findingsTitle").textContent = `Findings · run ${run.run_id.slice(0, 8)} · ${fmt(run.started_at)} · ${run.triggered_by}`;
+  table($("findings"), [["account", "account_name"], ["type", "drift_type"],
+    ["grant", f => `${f.privilege} ${f.granted_on} ${f.object_name}`, "mono"], ["grantor", "granted_by"],
+    ["action", "action"], ["result", "result", "pill"], ["sql / error", f => f.error || f.sql_executed, "mono"]], rows);
+  $("findingsCard").style.display = "block";
+  $("findingsCard").scrollIntoView({ behavior: "smooth" });
+}
+
+async function runNow(dry) {
+  if (!dry && !confirm("Enforce now? Unapproved PUBLIC grants will be revoked across the fleet.")) return;
+  for (const b of [$("btnDry"), $("btnRun")]) b.disabled = true;
+  toast(dry ? "dry run started…" : "enforcement started…", 60000);
+  try {
+    const r = await fetch("/api/run", { method: "POST", headers: { "Content-Type": "application/json" },
+                                       body: JSON.stringify({ dry_run: dry }) });
+    const res = await r.json();
+    toast(`${res.status}: ` + (res.accounts || []).map(a => `${a.account} ${a.status} (${a.drift} drift, ${a.remediated} fixed)`).join(" · "), 10000);
+    await load();
+  } catch (e) { toast("failed: " + e); }
+  finally { for (const b of [$("btnDry"), $("btnRun")]) b.disabled = false; }
+}
+$("btnDry").onclick = () => runNow(true);
+$("btnRun").onclick = () => runNow(false);
+load(); setInterval(load, 60000);
+</script>
+</body>
+</html>

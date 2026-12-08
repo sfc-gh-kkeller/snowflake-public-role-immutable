@@ -33,3 +33,7 @@ CREATE OR REPLACE TASK ENFORCE_PUBLIC_ROLE
 AS SELECT RUN_ENFORCEMENT('TASK', NULL);
 -- Resumed by scripts/demo.sh only AFTER a baseline is captured:
 --   ALTER TASK ENFORCE_PUBLIC_ROLE RESUME;
+
+-- Dashboard: public endpoint (Snowflake login required). Only roles holding the service role can open it.
+GRANT SERVICE ROLE ENFORCER_SVC!ALL_ENDPOINTS_USAGE TO ROLE PRG_ADMIN_ROLE;
+SHOW ENDPOINTS IN SERVICE ENFORCER_SVC;

@@ -92,7 +92,7 @@ def render_spec():
             lines += [f"    - snowflakeSecret:",
                       f"        objectName: PUBLIC_ROLE_GOV.CORE.KEY_{r}",
                       f"      directoryPath: /secrets/{r.lower()}"]
-    lines += ["  endpoints:", "  - name: api", "    port: 8080", "    public: false"]
+    lines += ["  endpoints:", "  - name: api", "    port: 8080", "    public: true"]
     print("\n".join(lines))
 
 

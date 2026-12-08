@@ -63,7 +63,9 @@ app/                    enforcer service (FastAPI)
   enforcer/policy.py      baseline + exceptions -> desired state
   enforcer/targets.py     LocalSession / LocalTarget (SPCS OAuth) and RemoteTarget (SQL API + JWT)
   enforcer/run.py         run orchestration, verification, audit, baseline capture
-  main.py                 /run, /health and the service-function endpoints
+  enforcer/dashboard.py   dashboard queries
+  static/index.html       dashboard (no external JS)
+  main.py                 /run, /health, /ui, /api/*, service-function endpoints
 Dockerfile              pixi-based image
 sql/01_orchestration.sql  roles, warehouse, compute pool, DB, tables, views, image repo
 sql/02_target.sql         per fleet account: enforcer role, service user, network policy
