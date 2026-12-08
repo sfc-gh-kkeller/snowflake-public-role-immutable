@@ -133,7 +133,10 @@ def run_enforcement(triggered_by: str = "MANUAL", dry_run: bool | None = None,
             wanted = {a.upper() for a in accounts}
             targets = [t for t in targets if t["ACCOUNT_NAME"].upper() in wanted]
         results = [check_account(session, policy, t, run_id, dry_run) for t in targets]
-        status = "ERROR" if any(r["status"] == "ERROR" for r in results) else "OK"
+        # Run status = worst account status, so PARTIAL/BLOCKED never hide behind an "OK" run.
+        severity = ["OK", "REMEDIATED", "DRIFT_DRY_RUN", "BLOCKED", "PARTIAL", "ERROR"]
+        worst = max((r["status"] for r in results), key=severity.index, default="OK")
+        status = worst if worst in ("ERROR", "PARTIAL", "BLOCKED") else "OK"
         session.query(
             """UPDATE AUDIT_RUNS SET ended_at=%s, accounts_checked=%s, drift_found=%s, remediated=%s,
                status=%s, summary=PARSE_JSON(%s) WHERE run_id=%s""",

@@ -41,6 +41,8 @@
   #toast { position:fixed; right:20px; bottom:20px; background:var(--panel); border:1px solid var(--line);
            border-radius:8px; padding:12px 16px; display:none; max-width:420px; }
   .two { display:grid; gap:16px; grid-template-columns:2fr 1fr; }
+  .grid > *, .two > * { min-width:0; }
+  td.mono { overflow-wrap:anywhere; }
   @media (max-width:1000px) { .two { grid-template-columns:1fr; } }
 </style>
 </head>
@@ -59,7 +61,7 @@
     <div class="grid" id="accounts"></div>
   </section>
   <div class="two">
-    <div class="card"><h2>Drift and remediation, last 30 days</h2><div id="trend"></div></div>
+    <div class="card"><h2>Drift and remediation, last 25 runs</h2><div id="trend"></div></div>
     <div class="card"><h2>Active policy</h2><div id="policy"></div></div>
   </div>
   <div class="two">
@@ -83,7 +85,14 @@ function el(tag, attrs, ...kids) {
   for (const k of kids) e.append(k instanceof Node ? k : document.createTextNode(k ?? ""));
   return e;
 }
-const fmt = (t) => t ? new Date(t.replace(" ", "T") + (/[Z+]/.test(t) ? "" : "Z")).toLocaleString() : "–";
+// Handles NTZ (UTC, no offset) and LTZ ("2026-12-08 05:03:01.123 -0800") timestamps.
+const fmt = (t) => {
+  if (!t) return "–";
+  let s = String(t).trim().replace(" ", "T").replace(/ ([+-]\d{2}):?(\d{2})$/, "$1:$2");
+  if (!/(Z|[+-]\d{2}:\d{2})$/.test(s)) s += "Z";
+  const d = new Date(s);
+  return isNaN(d) ? String(t) : d.toLocaleString();
+};
 const pill = (s) => el("span", { class: "pill s-" + (s || "none") }, s || "never checked");
 function toast(msg, ms = 5000) { const t = $("toast"); t.textContent = msg; t.style.display = "block";
   clearTimeout(t._h); t._h = setTimeout(() => t.style.display = "none", ms); }
@@ -107,24 +116,28 @@ function kpi(label, value, sub) {
             el("div", { class: "mute" }, sub || ""));
 }
 
-function trendChart(rows) {
+function trendChart(runs) {
+  const rows = runs.slice().reverse();  // oldest -> newest
   const W = 640, H = 180, P = 24, n = Math.max(rows.length, 1);
-  const max = Math.max(1, ...rows.map(r => Math.max(r.drift, r.remediated)));
-  const bw = (W - 2 * P) / n;
+  const max = Math.max(1, ...rows.map(r => Math.max(r.drift_found || 0, r.remediated || 0)));
+  const bw = Math.min((W - 2 * P) / n, 40);
   const ns = "http://www.w3.org/2000/svg";
   const svg = document.createElementNS(ns, "svg");
   svg.setAttribute("viewBox", `0 0 ${W} ${H}`); svg.setAttribute("width", "100%");
   const add = (tag, a, text) => { const e = document.createElementNS(ns, tag);
     for (const k in a) e.setAttribute(k, a[k]); if (text) e.textContent = text; svg.append(e); return e; };
+  add("line", { x1: P, x2: W - P, y1: H - P, y2: H - P, stroke: "#26323f" });
   rows.forEach((r, i) => {
-    const x = P + i * bw, h1 = (H - 2 * P) * r.drift / max, h2 = (H - 2 * P) * r.remediated / max;
+    const x = P + i * bw, d = r.drift_found || 0, f = r.remediated || 0;
+    const h1 = Math.max(d ? 2 : 0, (H - 2 * P) * d / max), h2 = Math.max(f ? 2 : 0, (H - 2 * P) * f / max);
     add("rect", { x: x + 2, y: H - P - h1, width: bw / 2 - 3, height: h1, fill: "#d29922" });
     add("rect", { x: x + bw / 2, y: H - P - h2, width: bw / 2 - 3, height: h2, fill: "#3fb950" });
-    if (r.problems) add("circle", { cx: x + bw / 2, cy: P - 8, r: 4, fill: "#f85149" });
-    add("text", { x: x + bw / 2, y: H - 8, "text-anchor": "middle" }, String(r.day).slice(5));
+    if (["ERROR", "PARTIAL", "BLOCKED"].includes(r.status)) add("circle", { cx: x + bw / 2, cy: P - 8, r: 4, fill: "#f85149" });
+    if (i % Math.ceil(n / 8) === 0) add("text", { x: x + bw / 2, y: H - 8, "text-anchor": "middle" },
+      fmt(r.started_at).split(", ").pop().replace(/:\d\d(?=\s|$)/, ""));
   });
   add("text", { x: P, y: 12 }, "max " + max);
-  const legend = el("div", { class: "mute" }, "amber = drift found, green = remediated, red dot = errors/blocked that day");
+  const legend = el("div", { class: "mute" }, "per run: amber = drift found, green = remediated, red dot = run had errors/blocked accounts");
   return [svg, legend];
 }
 
@@ -155,7 +168,7 @@ async function load() {
     a.account_url ? el("div", { class: "mono mute" }, a.account_url) : "",
     a.error ? el("div", { class: "mono", style: "color:var(--bad)" }, a.error.split("\n")[0]) : "")));
 
-  $("trend").replaceChildren(...trendChart(d.trend));
+  $("trend").replaceChildren(...trendChart(d.runs));
 
   if (p) {
     const scopes = Object.entries(p.scopes ? (typeof p.scopes === "string" ? JSON.parse(p.scopes) : p.scopes) : {});

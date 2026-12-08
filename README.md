@@ -3,6 +3,21 @@
 A reference demo that keeps the `PUBLIC` role of many Snowflake accounts pinned to an approved,
 versioned state. Drift is detected, auto-remediated, and every check is written to an audit trail.
 
+![Fleet overview: three accounts (AWS self, AWS remote, Azure remote) compliant, per-run drift vs. remediation, active policy v3](docs/img/01-overview.png)
+
+<table>
+<tr>
+<td width="50%"><img src="docs/img/02-run-findings.png" alt="Findings of one run: rogue grants revoked, removed baseline grant re-granted, exception allowed"></td>
+<td width="50%"><img src="docs/img/03-not-effective.png" alt="Silent no-op REVOKE caught and flagged NOT_EFFECTIVE with the grantor"></td>
+</tr>
+<tr>
+<td><sub><b>Run findings and remediation log:</b> rogue grants revoked, a removed baseline grant re-granted, an approved exception left in place, each with the exact SQL and result.</sub></td>
+<td><sub><b>Verified remediation:</b> an account-level <code>REVOKE</code> that Snowflake accepted but did not apply (the grantor was outside the enforcer's hierarchy) is flagged <code>NOT_EFFECTIVE</code> instead of reported as fixed.</sub></td>
+</tr>
+</table>
+
+<sub>Screenshots are from a live run (an AWS orchestration account enforcing itself, a loopback remote and an Azure West Europe account). Account identifiers are redacted with <code>scripts/preview_dashboard.py</code>.</sub>
+
 - **Policy** lives in an *orchestration* account (append-only, versioned tables).
 - **Enforcer** is a small Python service on **Snowpark Container Services (SPCS)**.
   - The orchestration account itself (`SELF`) is checked through the service's own OAuth session.
