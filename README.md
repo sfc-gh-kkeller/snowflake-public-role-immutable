@@ -183,6 +183,24 @@ baseline keeps them in the approved set, so they never show up as drift.
 **Adding a fleet account means a service update.** SPCS mounts secrets from the service spec, so
 `deploy.sh` re-renders the spec and runs `ALTER SERVICE`. It is idempotent.
 
+**Cross-cloud works the same way.** This was tested with an AWS orchestration account enforcing
+an Azure (West Europe) account over the SQL API. Only the hostname in the egress rule and the
+key secret differ.
+
+**Split the baseline before you enforce a new account.**
+- Accounts rarely share an identical PUBLIC state. For example, the Azure test account had
+  `SAMPLE_DATA` share grants and lacked AWS-only databases, which showed up as 101 drift items in
+  the first dry run. The circuit breaker would have blocked a remediation run anyway.
+- One practical pattern:
+  1. Onboard a new account with `dry_run = TRUE`.
+  2. Then write a new policy version with the grants shared by every account under `'*'` and
+     the differences under each `account_name`.
+- `CAPTURE_BASELINE('<ACCOUNT>', '<ACCOUNT>', ...)` captures one account's grants as rows for
+  that account only.
+
+**Grants on shared (imported) databases** cannot be revoked object by object; PUBLIC keeps them
+through the share. Keeping them in the account baseline avoids noise.
+
 ## Hardening options for the PUBLIC role
 
 Ideas to consider alongside (or instead of) a reconciler like this:
