@@ -1,0 +1,31 @@
+[workspace]
+name = "snowflake-public-role-immutable"
+version = "0.1.0"
+description = "Enforce an immutable PUBLIC role across a fleet of Snowflake accounts (SPCS + SQL API)"
+channels = ["conda-forge"]
+platforms = ["osx-arm64", "osx-64", "linux-64"]
+
+[dependencies]
+python = "3.11.*"
+snowflake-connector-python = ">=3.12"
+pyjwt = ">=2.8"
+cryptography = ">=42"
+requests = ">=2.31"
+fastapi = ">=0.110"
+uvicorn = ">=0.29"
+
+[feature.dev.dependencies]
+pytest = ">=8"
+opentofu = "*"
+
+[environments]
+default = { features = ["dev"], solve-group = "main" }
+prod = { features = [], solve-group = "main" }
+
+[tasks]
+test = "pytest -q tests"
+serve = "uvicorn --app-dir app main:app --host 0.0.0.0 --port 8080"
+fleet = "python scripts/fleet.py"
+tofu-validate = "cd tofu/orchestration && tofu init -backend=false -input=false && tofu validate && cd ../target && tofu init -backend=false -input=false && tofu validate"
+deploy = "bash scripts/deploy.sh"
+demo = "bash scripts/demo.sh"

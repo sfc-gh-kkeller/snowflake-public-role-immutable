@@ -1,0 +1,148 @@
+-- Orchestration account bootstrap. Run as ACCOUNTADMIN (or equivalent) via:
+--   snow sql -c <conn> -f sql/01_orchestration.sql -D "deployer_user=<USER>"
+-- Ownership model: PRG_ADMIN_ROLE owns the data; the enforcer service role gets
+-- INSERT-only on audit tables so it cannot rewrite history.
+
+USE ROLE ACCOUNTADMIN;
+
+CREATE ROLE IF NOT EXISTS PRG_ADMIN_ROLE COMMENT = 'Owns PUBLIC-role governance data and policy';
+CREATE ROLE IF NOT EXISTS PRG_ENFORCER_ROLE COMMENT = 'Runs the PUBLIC-role enforcer SPCS service';
+GRANT ROLE PRG_ADMIN_ROLE TO ROLE SECURITYADMIN;
+GRANT ROLE PRG_ENFORCER_ROLE TO ROLE PRG_ADMIN_ROLE;
+GRANT ROLE PRG_ADMIN_ROLE TO USER IDENTIFIER('"<% deployer_user %>"');
+
+-- Needed to remediate PUBLIC in this (SELF) account.
+GRANT MANAGE GRANTS ON ACCOUNT TO ROLE PRG_ENFORCER_ROLE;
+GRANT BIND SERVICE ENDPOINT ON ACCOUNT TO ROLE PRG_ENFORCER_ROLE;
+GRANT EXECUTE TASK ON ACCOUNT TO ROLE PRG_ENFORCER_ROLE;
+
+CREATE WAREHOUSE IF NOT EXISTS PRG_WH WAREHOUSE_SIZE = XSMALL AUTO_SUSPEND = 60 INITIALLY_SUSPENDED = TRUE;
+GRANT USAGE ON WAREHOUSE PRG_WH TO ROLE PRG_ENFORCER_ROLE;
+GRANT OWNERSHIP ON WAREHOUSE PRG_WH TO ROLE PRG_ADMIN_ROLE COPY CURRENT GRANTS;
+
+CREATE COMPUTE POOL IF NOT EXISTS PRG_POOL MIN_NODES = 1 MAX_NODES = 1 INSTANCE_FAMILY = CPU_X64_XS
+  AUTO_SUSPEND_SECS = 600 AUTO_RESUME = TRUE;
+GRANT USAGE, MONITOR ON COMPUTE POOL PRG_POOL TO ROLE PRG_ENFORCER_ROLE;
+
+CREATE DATABASE IF NOT EXISTS PUBLIC_ROLE_GOV;
+GRANT OWNERSHIP ON DATABASE PUBLIC_ROLE_GOV TO ROLE PRG_ADMIN_ROLE COPY CURRENT GRANTS;
+USE ROLE PRG_ADMIN_ROLE;
+CREATE SCHEMA IF NOT EXISTS PUBLIC_ROLE_GOV.CORE WITH MANAGED ACCESS;
+USE SCHEMA PUBLIC_ROLE_GOV.CORE;
+
+-- ---------------------------------------------------------------- policy (append-only)
+CREATE TABLE IF NOT EXISTS POLICY_VERSIONS (
+  policy_version NUMBER NOT NULL PRIMARY KEY,
+  created_at     TIMESTAMP_LTZ DEFAULT CURRENT_TIMESTAMP(),
+  created_by     VARCHAR,
+  comment        VARCHAR
+);
+CREATE TABLE IF NOT EXISTS POLICY_BASELINE (
+  policy_version NUMBER  NOT NULL,
+  account_name   VARCHAR NOT NULL COMMENT '* = fleet-wide, otherwise TARGET_ACCOUNTS.account_name',
+  privilege      VARCHAR NOT NULL,
+  granted_on     VARCHAR NOT NULL,
+  object_name    VARCHAR NOT NULL COMMENT 'ACCOUNT for account-level privileges',
+  created_at     TIMESTAMP_LTZ DEFAULT CURRENT_TIMESTAMP(),
+  created_by     VARCHAR
+);
+CREATE TABLE IF NOT EXISTS POLICY_EXCEPTIONS (
+  exception_id   VARCHAR DEFAULT UUID_STRING() PRIMARY KEY,
+  account_name   VARCHAR NOT NULL COMMENT '* = fleet-wide',
+  privilege      VARCHAR NOT NULL,
+  granted_on     VARCHAR NOT NULL,
+  object_name    VARCHAR NOT NULL,
+  justification  VARCHAR NOT NULL,
+  ticket         VARCHAR,
+  requested_by   VARCHAR,
+  approved_by    VARCHAR NOT NULL,
+  valid_from     TIMESTAMP_LTZ DEFAULT CURRENT_TIMESTAMP(),
+  valid_to       TIMESTAMP_LTZ COMMENT 'NULL = no expiry (discouraged)',
+  created_at     TIMESTAMP_LTZ DEFAULT CURRENT_TIMESTAMP()
+);
+
+-- ---------------------------------------------------------------- fleet
+CREATE TABLE IF NOT EXISTS TARGET_ACCOUNTS (
+  account_name       VARCHAR NOT NULL PRIMARY KEY COMMENT 'logical name; also the secret mount dir (lowercase)',
+  mode               VARCHAR NOT NULL COMMENT 'SELF = local session, REMOTE = SQL API',
+  account_identifier VARCHAR COMMENT 'ORGNAME-ACCOUNTNAME used in the JWT',
+  account_url        VARCHAR COMMENT 'orgname-accountname.snowflakecomputing.com',
+  username           VARCHAR,
+  role_name          VARCHAR,
+  enabled            BOOLEAN DEFAULT TRUE,
+  dry_run            BOOLEAN DEFAULT FALSE,
+  enforce_missing    BOOLEAN DEFAULT TRUE COMMENT 're-grant baseline privileges that were removed'
+);
+
+-- ---------------------------------------------------------------- audit (insert-only for enforcer)
+CREATE TABLE IF NOT EXISTS AUDIT_RUNS (
+  run_id           VARCHAR PRIMARY KEY,
+  started_at       TIMESTAMP_NTZ,
+  ended_at         TIMESTAMP_NTZ,
+  triggered_by     VARCHAR,
+  policy_version   NUMBER,
+  accounts_checked NUMBER,
+  drift_found      NUMBER,
+  remediated       NUMBER,
+  status           VARCHAR,
+  summary          VARIANT
+) COMMENT = 'timestamps in UTC';
+CREATE TABLE IF NOT EXISTS AUDIT_ACCOUNT_CHECKS (
+  run_id          VARCHAR,
+  account_name    VARCHAR,
+  mode            VARCHAR,
+  dry_run         BOOLEAN,
+  started_at      TIMESTAMP_NTZ,
+  ended_at        TIMESTAMP_NTZ,
+  grants_observed NUMBER,
+  drift_found     NUMBER,
+  remediated      NUMBER,
+  status          VARCHAR COMMENT 'OK | REMEDIATED | DRIFT_DRY_RUN | BLOCKED | PARTIAL | ERROR',
+  error           VARCHAR
+) COMMENT = 'timestamps in UTC';
+CREATE TABLE IF NOT EXISTS AUDIT_FINDINGS (
+  run_id        VARCHAR,
+  account_name  VARCHAR,
+  checked_at    TIMESTAMP_NTZ,
+  drift_type    VARCHAR COMMENT 'EXTRA | MISSING | EXCEPTION',
+  privilege     VARCHAR,
+  granted_on    VARCHAR,
+  object_name   VARCHAR,
+  granted_by    VARCHAR COMMENT 'grantor role from SHOW GRANTS (NULL for MISSING)',
+  exception_id  VARCHAR,
+  action        VARCHAR COMMENT 'REVOKE | GRANT | DRY_RUN | REPORT_ONLY | UNSUPPORTED | ALLOWED_BY_EXCEPTION',
+  sql_executed  VARCHAR,
+  result        VARCHAR COMMENT 'SUCCESS | FAILED | NOT_EFFECTIVE | SKIPPED | MANUAL | OK',
+  error         VARCHAR,
+  remediated_at TIMESTAMP_NTZ
+) COMMENT = 'timestamps in UTC';
+ALTER TABLE AUDIT_FINDINGS ADD COLUMN IF NOT EXISTS granted_by VARCHAR;
+
+CREATE OR REPLACE VIEW V_LATEST_ACCOUNT_STATUS AS
+SELECT * FROM AUDIT_ACCOUNT_CHECKS
+QUALIFY ROW_NUMBER() OVER (PARTITION BY account_name ORDER BY started_at DESC) = 1;
+
+CREATE OR REPLACE VIEW V_REMEDIATIONS AS
+SELECT f.checked_at, f.account_name, f.drift_type, f.privilege, f.granted_on, f.object_name, f.granted_by,
+       f.action, f.sql_executed, f.result, f.error, r.triggered_by, r.policy_version, f.run_id
+FROM AUDIT_FINDINGS f JOIN AUDIT_RUNS r USING (run_id)
+WHERE f.action IN ('REVOKE','GRANT','DRY_RUN','UNSUPPORTED');
+
+-- ---------------------------------------------------------------- enforcer privileges
+GRANT USAGE ON DATABASE PUBLIC_ROLE_GOV TO ROLE PRG_ENFORCER_ROLE;
+GRANT USAGE ON SCHEMA PUBLIC_ROLE_GOV.CORE TO ROLE PRG_ENFORCER_ROLE;
+GRANT SELECT ON TABLE TARGET_ACCOUNTS TO ROLE PRG_ENFORCER_ROLE;
+GRANT SELECT ON TABLE POLICY_EXCEPTIONS TO ROLE PRG_ENFORCER_ROLE;
+GRANT SELECT, INSERT ON TABLE POLICY_VERSIONS TO ROLE PRG_ENFORCER_ROLE;
+GRANT SELECT, INSERT ON TABLE POLICY_BASELINE TO ROLE PRG_ENFORCER_ROLE;
+GRANT SELECT, INSERT ON TABLE AUDIT_FINDINGS TO ROLE PRG_ENFORCER_ROLE;
+GRANT SELECT, INSERT ON TABLE AUDIT_ACCOUNT_CHECKS TO ROLE PRG_ENFORCER_ROLE;
+GRANT SELECT, INSERT, UPDATE ON TABLE AUDIT_RUNS TO ROLE PRG_ENFORCER_ROLE;  -- UPDATE closes the run row
+GRANT SELECT ON VIEW V_LATEST_ACCOUNT_STATUS TO ROLE PRG_ENFORCER_ROLE;
+GRANT SELECT ON VIEW V_REMEDIATIONS TO ROLE PRG_ENFORCER_ROLE;
+GRANT CREATE SERVICE, CREATE FUNCTION, CREATE TASK ON SCHEMA PUBLIC_ROLE_GOV.CORE TO ROLE PRG_ENFORCER_ROLE;
+
+CREATE IMAGE REPOSITORY IF NOT EXISTS IMAGES;
+GRANT READ, WRITE ON IMAGE REPOSITORY IMAGES TO ROLE PRG_ENFORCER_ROLE;
+CREATE STAGE IF NOT EXISTS SPECS;
+GRANT READ ON STAGE SPECS TO ROLE PRG_ENFORCER_ROLE;

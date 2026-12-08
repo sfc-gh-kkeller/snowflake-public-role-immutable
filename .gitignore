@@ -1,0 +1,12 @@
+.pixi/
+.keys/
+config.env
+build/
+*.p8
+*.pem
+.terraform/
+*.tfstate*
+*.tfvars
+__pycache__/
+.pytest_cache/
+.snowflake/

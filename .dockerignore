@@ -1,0 +1,7 @@
+.pixi
+.keys
+config.env
+build
+tofu
+tests
+.snowflake
