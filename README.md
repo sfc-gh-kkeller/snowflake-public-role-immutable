@@ -149,6 +149,30 @@ SELECT * FROM AUDIT_RUNS ORDER BY started_at DESC;
 - `PARTIAL` (a change failed or was `NOT_EFFECTIVE`)
 - `ERROR` (for example connection or auth problems)
 
+## Dashboard
+
+The same SPCS service serves a dashboard on its public endpoint (`/ui`). Snowflake handles
+login, and only roles that hold the service role can open it:
+
+```sql
+GRANT SERVICE ROLE PUBLIC_ROLE_GOV.CORE.ENFORCER_SVC!ALL_ENDPOINTS_USAGE TO ROLE PRG_ADMIN_ROLE;
+SHOW ENDPOINTS IN SERVICE PUBLIC_ROLE_GOV.CORE.ENFORCER_SVC;   -- ingress_url -> https://<url>/ui
+```
+
+It shows:
+- fleet compliance KPIs and a per-account status card (mode, PUBLIC grant count, last drift/fixes,
+  last error),
+- a 30-day drift vs. remediation chart,
+- the active policy version with grant counts per scope,
+- exceptions (active and expired),
+- recent runs, which you can click to see each finding,
+- the remediation log with grantor, SQL and result.
+
+**Dry run now** and **Enforce now** call `/api/run` and record the person who clicked as
+`triggered_by = 'UI:<user>'`. The page is a single static file with no external scripts, and all
+values are rendered as text. The run endpoint only accepts same-origin `application/json`
+requests.
+
 ## Things learned building this
 
 **Exceptions are per grant, not per user.** Every user and role inherits `PUBLIC`, and it
